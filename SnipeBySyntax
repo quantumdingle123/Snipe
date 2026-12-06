@@ -1484,87 +1484,13 @@ local TglAutoClaim = CatRewards:CreateToggle(
 
 local CatEvents = FarmTab:CreateCategory("Events", false, 5)
 
-local TglAutoEvent = CatEvents:CreateToggle(
+CatEvents:CreateToggle(
     "Auto Event",
     "Automatically participates in events and dodges attacks",
     eventCfg.Enabled,
     function(val)
         eventCfg.Enabled = val
         saveConfig()
-    end
-)
-
-local CatConfig = FarmTab:CreateCategory("Config", false, 6)
-
-CatConfig:CreateButton(
-    "Save Config",
-    "Saves your current settings",
-    "Save",
-    function()
-        if saveConfig() then
-            Window:Notify({
-                Title = "Config",
-                Content = "Settings saved",
-                Duration = 2
-            })
-        else
-            Window:Notify({
-                Title = "Config",
-                Content = "Saving is not supported here",
-                Duration = 2
-            })
-        end
-    end
-)
-
-CatConfig:CreateButton(
-    "Reset Config",
-    "Restores all settings back to default",
-    "Reset",
-    function()
-        snipeCfg.Enabled = false
-        snipeCfg.DurationValue = 5
-        snipeCfg.DurationUnit = "Minutes"
-        trainCfg.Enabled = false
-        trainCfg.DurationValue = 5
-        trainCfg.DurationUnit = "Minutes"
-        dummyCfg.Enabled = false
-        gunCfg.Enabled = false
-        farmCfg.Enabled = false
-        bestPetsCfg.Enabled = false
-        sellCfg.Enabled = false
-        sellCfg.KeepMutations = false
-        claimCfg.Enabled = false
-        eventCfg.Enabled = false
-        uiConfig.Theme = "Sapphire"
-        uiConfig.Transparency = 0
-
-        TglAutoShoot:SetValue(false, false)
-        ShootDurationBox:SetValue("5")
-        DdShootUnit:SetValue("Minutes", false)
-        TglAutoTrain:SetValue(false, false)
-        TrainDurationBox:SetValue("5")
-        DdTrainUnit:SetValue("Minutes", false)
-        TglDummyUpgrade:SetValue(false, false)
-        TglGunUpgrade:SetValue(false, false)
-        TglFarmUpgrade:SetValue(false, false)
-        TglBestPets:SetValue(false, false)
-        TglAutoSell:SetValue(false, false)
-        TglKeepMutations:SetValue(false, false)
-        TglAutoClaim:SetValue(false, false)
-        TglAutoEvent:SetValue(false, false)
-
-        exitScopeIfActive()
-        leaveAfkStation()
-        rebuildSchedule()
-        Window:SetTheme("Sapphire")
-        Window:SetTransparency(0)
-        saveConfig()
-        Window:Notify({
-            Title = "Config",
-            Content = "Settings reset to default",
-            Duration = 2
-        })
     end
 )
 
