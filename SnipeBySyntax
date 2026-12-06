@@ -148,6 +148,124 @@ local UNIT_MULTIPLIERS = {
     Hours = 3600
 }
 
+local CONFIG_FOLDER = "SyntaxisHub"
+local CONFIG_PATH = CONFIG_FOLDER .. "/SnipeForAnimals.json"
+
+local uiConfig = {
+    Theme = "Sapphire",
+    Transparency = 0
+}
+
+local function buildConfigPayload()
+    return {
+        Theme = uiConfig.Theme,
+        Transparency = uiConfig.Transparency,
+        AutoShoot = snipeCfg.Enabled == true,
+        ShootDuration = tonumber(snipeCfg.DurationValue) or 5,
+        ShootUnit = tostring(snipeCfg.DurationUnit or "Minutes"),
+        AutoTrain = trainCfg.Enabled == true,
+        TrainDuration = tonumber(trainCfg.DurationValue) or 5,
+        TrainUnit = tostring(trainCfg.DurationUnit or "Minutes"),
+        AutoDummyUpgrade = dummyCfg.Enabled == true,
+        AutoGunUpgrade = gunCfg.Enabled == true,
+        AutoFarmUpgrade = farmCfg.Enabled == true,
+        AutoBestPets = bestPetsCfg.Enabled == true,
+        AutoSell = sellCfg.Enabled == true,
+        KeepMutations = sellCfg.KeepMutations == true,
+        AutoClaim = claimCfg.Enabled == true
+    }
+end
+
+local function saveConfig()
+    if type(writefile) ~= "function" then return false end
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        local okDir, hasDir = pcall(isfolder, CONFIG_FOLDER)
+        if okDir and not hasDir then
+            local okMake, errMake = pcall(makefolder, CONFIG_FOLDER)
+            if not okMake then
+                reportError("Config", errMake)
+            end
+        end
+    end
+    local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, buildConfigPayload())
+    if not okEnc then
+        reportError("Config", encoded)
+        return false
+    end
+    local okWrite, errWrite = pcall(writefile, CONFIG_PATH, encoded)
+    if not okWrite then
+        reportError("Config", errWrite)
+        return false
+    end
+    return true
+end
+
+local function loadConfig()
+    if type(readfile) ~= "function" then return end
+    if type(isfile) == "function" then
+        local okExists, exists = pcall(isfile, CONFIG_PATH)
+        if not okExists or not exists then return end
+    end
+    local okRead, raw = pcall(readfile, CONFIG_PATH)
+    if not okRead or type(raw) ~= "string" or raw == "" then
+        return
+    end
+    local okDec, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not okDec then
+        reportError("Config", data)
+        return
+    end
+    if type(data) ~= "table" then return end
+
+    if type(data.Theme) == "string" and #data.Theme > 0 then
+        uiConfig.Theme = data.Theme
+    end
+    if type(data.Transparency) == "number" then
+        uiConfig.Transparency = math.clamp(data.Transparency, 0, 100)
+    end
+    if type(data.AutoShoot) == "boolean" then
+        snipeCfg.Enabled = data.AutoShoot
+    end
+    if type(data.ShootDuration) == "number" and data.ShootDuration > 0 then
+        snipeCfg.DurationValue = data.ShootDuration
+    end
+    if type(data.ShootUnit) == "string" and UNIT_MULTIPLIERS[data.ShootUnit] then
+        snipeCfg.DurationUnit = data.ShootUnit
+    end
+    if type(data.AutoTrain) == "boolean" then
+        trainCfg.Enabled = data.AutoTrain
+    end
+    if type(data.TrainDuration) == "number" and data.TrainDuration > 0 then
+        trainCfg.DurationValue = data.TrainDuration
+    end
+    if type(data.TrainUnit) == "string" and UNIT_MULTIPLIERS[data.TrainUnit] then
+        trainCfg.DurationUnit = data.TrainUnit
+    end
+    if type(data.AutoDummyUpgrade) == "boolean" then
+        dummyCfg.Enabled = data.AutoDummyUpgrade
+    end
+    if type(data.AutoGunUpgrade) == "boolean" then
+        gunCfg.Enabled = data.AutoGunUpgrade
+    end
+    if type(data.AutoFarmUpgrade) == "boolean" then
+        farmCfg.Enabled = data.AutoFarmUpgrade
+    end
+    if type(data.AutoBestPets) == "boolean" then
+        bestPetsCfg.Enabled = data.AutoBestPets
+    end
+    if type(data.AutoSell) == "boolean" then
+        sellCfg.Enabled = data.AutoSell
+    end
+    if type(data.KeepMutations) == "boolean" then
+        sellCfg.KeepMutations = data.KeepMutations
+    end
+    if type(data.AutoClaim) == "boolean" then
+        claimCfg.Enabled = data.AutoClaim
+    end
+end
+
+loadConfig()
+
 local rng = Random.new()
 local running = true
 local conns = {}
@@ -817,8 +935,9 @@ end)
 
 local Window = SyntaxisLib:CreateWindow({
     Title = "Syntaxis",
-    GameName = "Hunt Hub",
-    Theme = "Sapphire",
+    GameName = "Snipe For Animals",
+    Theme = uiConfig.Theme,
+    Transparency = uiConfig.Transparency,
     ShowLoader = true,
     LoaderDuration = 2.4,
     LoaderBlur = true
@@ -843,7 +962,7 @@ local FarmTab = Window:CreateTab("Farm", "Farm")
 
 local CatMain = FarmTab:CreateCategory("Main", true, 1)
 
-CatMain:CreateToggle(
+local TglAutoShoot = CatMain:CreateToggle(
     "Auto Shoot",
     "Automatically shoots the best animals in range",
     snipeCfg.Enabled,
@@ -853,6 +972,7 @@ CatMain:CreateToggle(
             exitScopeIfActive()
         end
         rebuildSchedule()
+        saveConfig()
     end
 )
 
@@ -867,13 +987,14 @@ ShootDurationBox = CatMain:CreateTextbox(
         if parsed and parsed > 0 then
             snipeCfg.DurationValue = parsed
             rebuildSchedule()
+            saveConfig()
         else
             ShootDurationBox:SetValue(tostring(snipeCfg.DurationValue))
         end
     end
 )
 
-CatMain:CreateDropdown(
+local DdShootUnit = CatMain:CreateDropdown(
     "Shoot Time Unit",
     "Choose seconds, minutes, or hours",
     { "Seconds", "Minutes", "Hours" },
@@ -881,12 +1002,13 @@ CatMain:CreateDropdown(
     function(unit)
         snipeCfg.DurationUnit = unit
         rebuildSchedule()
+        saveConfig()
     end
 )
 
 CatMain:CreateSeparator()
 
-CatMain:CreateToggle(
+local TglAutoTrain = CatMain:CreateToggle(
     "Auto Train",
     "Automatically trains your scope for you",
     trainCfg.Enabled,
@@ -896,6 +1018,7 @@ CatMain:CreateToggle(
             leaveAfkStation()
         end
         rebuildSchedule()
+        saveConfig()
         if val and isTrainAllowed() then
             local activeAfkGui = pg:FindFirstChild("AfkStation")
             if activeAfkGui then
@@ -920,13 +1043,14 @@ TrainDurationBox = CatMain:CreateTextbox(
         if parsed and parsed > 0 then
             trainCfg.DurationValue = parsed
             rebuildSchedule()
+            saveConfig()
         else
             TrainDurationBox:SetValue(tostring(trainCfg.DurationValue))
         end
     end
 )
 
-CatMain:CreateDropdown(
+local DdTrainUnit = CatMain:CreateDropdown(
     "Train Time Unit",
     "Choose seconds, minutes, or hours",
     { "Seconds", "Minutes", "Hours" },
@@ -934,81 +1058,89 @@ CatMain:CreateDropdown(
     function(unit)
         trainCfg.DurationUnit = unit
         rebuildSchedule()
+        saveConfig()
     end
 )
 
 local CatUpgrades = FarmTab:CreateCategory("Upgrades", false, 2)
 
-CatUpgrades:CreateToggle(
+local TglDummyUpgrade = CatUpgrades:CreateToggle(
     "Auto Dummy Upgrade",
     "Automatically upgrades your training target",
     dummyCfg.Enabled,
     function(val)
         dummyCfg.Enabled = val
+        saveConfig()
     end
 )
 
-CatUpgrades:CreateToggle(
+local TglGunUpgrade = CatUpgrades:CreateToggle(
     "Auto Gun Upgrade",
     "Automatically buys and equips better guns",
     gunCfg.Enabled,
     function(val)
         gunCfg.Enabled = val
+        saveConfig()
     end
 )
 
-CatUpgrades:CreateToggle(
+local TglFarmUpgrade = CatUpgrades:CreateToggle(
     "Auto Farm Upgrade",
     "Automatically upgrades your farm size",
     farmCfg.Enabled,
     function(val)
         farmCfg.Enabled = val
+        saveConfig()
     end
 )
 
 local CatPets = FarmTab:CreateCategory("Pets", false, 3)
 
-CatPets:CreateToggle(
+local TglBestPets = CatPets:CreateToggle(
     "Auto Best Pets",
     "Automatically equips your strongest pets",
     bestPetsCfg.Enabled,
     function(val)
         bestPetsCfg.Enabled = val
+        saveConfig()
         if val then
             task.defer(checkAndEquipBest)
         end
     end
 )
 
-CatPets:CreateToggle(
+local TglAutoSell = CatPets:CreateToggle(
     "Auto Sell",
     "Automatically sells your extra weaker pets",
     sellCfg.Enabled,
     function(val)
         sellCfg.Enabled = val
+        saveConfig()
         if val then
             task.defer(trySellPets)
         end
     end
 )
 
-CatPets:CreateToggle(
+local TglKeepMutations = CatPets:CreateToggle(
     "Keep Mutations",
     "Prevents mutated pets from being sold",
     sellCfg.KeepMutations,
     function(val)
         sellCfg.KeepMutations = val
+        saveConfig()
     end
 )
 
 local CatRewards = FarmTab:CreateCategory("Rewards", false, 4)
 
-CatRewards:CreateToggle(
+local TglAutoClaim = CatRewards:CreateToggle(
     "Auto Claim",
     "Automatically claims bounties, trails, and free chests",
     claimCfg.Enabled,
     function(val)
         claimCfg.Enabled = val
+        saveConfig()
         if val then
             task.spawn(function()
                 checkBounties()
@@ -1019,8 +1151,106 @@ CatRewards:CreateToggle(
     end
 )
 
-Window:CreateSettingsTab("Settings", "Settings")
+local CatConfig = FarmTab:CreateCategory("Config", false, 5)
+
+CatConfig:CreateButton(
+    "Save Config",
+    "Saves your current settings",
+    "Save",
+    function()
+        if saveConfig() then
+            Window:Notify({
+                Title = "Config",
+                Content = "Settings saved",
+                Duration = 2
+            })
+        else
+            Window:Notify({
+                Title = "Config",
+                Content = "Saving is not supported here",
+                Duration = 2
+            })
+        end
+    end
+)
+
+CatConfig:CreateButton(
+    "Reset Config",
+    "Restores all settings back to default",
+    "Reset",
+    function()
+        snipeCfg.Enabled = false
+        snipeCfg.DurationValue = 5
+        snipeCfg.DurationUnit = "Minutes"
+        trainCfg.Enabled = false
+        trainCfg.DurationValue = 5
+        trainCfg.DurationUnit = "Minutes"
+        dummyCfg.Enabled = false
+        gunCfg.Enabled = false
+        farmCfg.Enabled = false
+        bestPetsCfg.Enabled = false
+        sellCfg.Enabled = false
+        sellCfg.KeepMutations = false
+        claimCfg.Enabled = false
+        uiConfig.Theme = "Sapphire"
+        uiConfig.Transparency = 0
+
+        TglAutoShoot:SetValue(false, false)
+        ShootDurationBox:SetValue("5")
+        DdShootUnit:SetValue("Minutes", false)
+        TglAutoTrain:SetValue(false, false)
+        TrainDurationBox:SetValue("5")
+        DdTrainUnit:SetValue("Minutes", false)
+        TglDummyUpgrade:SetValue(false, false)
+        TglGunUpgrade:SetValue(false, false)
+        TglFarmUpgrade:SetValue(false, false)
+        TglBestPets:SetValue(false, false)
+        TglAutoSell:SetValue(false, false)
+        TglKeepMutations:SetValue(false, false)
+        TglAutoClaim:SetValue(false, false)
+
+        exitScopeIfActive()
+        leaveAfkStation()
+        rebuildSchedule()
+        Window:SetTheme("Sapphire")
+        Window:SetTransparency(0)
+        saveConfig()
+        Window:Notify({
+            Title = "Config",
+            Content = "Settings reset to default",
+            Duration = 2
+        })
+    end
+)
+
+Window:CreateSettingsTab("Settings", "Settings", {
+    OnThemeSelected = function(themeName)
+        uiConfig.Theme = themeName
+        saveConfig()
+    end,
+    OnTransparencyChanged = function(percent)
+        uiConfig.Transparency = percent
+        saveConfig()
+    end
+})
 Window:Initialize()
+
+if snipeCfg.Enabled or trainCfg.Enabled then
+    rebuildSchedule()
+end
+if bestPetsCfg.Enabled then
+    task.defer(checkAndEquipBest)
+end
+if sellCfg.Enabled then
+    task.defer(trySellPets)
+end
+if claimCfg.Enabled then
+    task.spawn(function()
+        checkBounties()
+        checkIndexTrails()
+        checkFreeChest()
+    end)
+end
 
 local cleaned = false
 local function stopAll(destroyWindow)
