@@ -16,7 +16,9 @@ local cleanupKeys = {
     "AutoBestPetsCleanup",
     "AutoSellCleanup",
     "AutoClaimCleanup",
-    "AutoSnipeCleanup"
+    "AutoSnipeCleanup",
+    "EventAutoShootCleanup",
+    "AutoEventCleanup"
 }
 for _, key in ipairs(cleanupKeys) do
     if type(env[key]) == "function" then
@@ -44,6 +46,7 @@ local Client = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client")
 
 local AfkStation = require(Shared:WaitForChild("AfkStation"))
 local AnimalIndex = require(Shared:WaitForChild("AnimalIndex"))
+local Clock = require(Shared:WaitForChild("Clock"))
 local Eggs = require(Shared:WaitForChild("Eggs"))
 local Farm = require(Shared:WaitForChild("Farm"))
 local GunShop = require(Shared:WaitForChild("GunShop"))
@@ -72,6 +75,7 @@ local GunShopEquip = Remotes:WaitForChild("GunShopEquip")
 local HerdRefused = Remotes:WaitForChild("HerdRefused")
 local HerdShoot = Remotes:WaitForChild("HerdShoot")
 local ShotFx = Remotes:WaitForChild("ShotFx")
+local ShotTarget = Remotes:WaitForChild("ShotTarget")
 
 env.autotrain = {
     Enabled = false,
@@ -133,6 +137,18 @@ env.autoclaim = {
     CheckInterval = 2.0
 }
 
+env.autoevent = {
+    Enabled = false,
+    FrostFlyers = true,
+    FrostAutoGoToLine = false,
+    FrostCooldown = 0.40,
+    SnowGlobe = true,
+    SnowGlobeHitBossYetis = true,
+    SnowGlobeDodge = true,
+    SnowGlobeCooldown = 0.18,
+    PollInterval = 0.05
+}
+
 local trainCfg = env.autotrain
 local snipeCfg = env.autosnipe
 local dummyCfg = env.autodummyupgrade
@@ -141,6 +157,7 @@ local farmCfg = env.autofarmupgrade
 local bestPetsCfg = env.autobestpets
 local sellCfg = env.autosell
 local claimCfg = env.autoclaim
+local eventCfg = env.autoevent
 
 local UNIT_MULTIPLIERS = {
     Seconds = 1,
@@ -172,7 +189,8 @@ local function buildConfigPayload()
         AutoBestPets = bestPetsCfg.Enabled == true,
         AutoSell = sellCfg.Enabled == true,
         KeepMutations = sellCfg.KeepMutations == true,
-        AutoClaim = claimCfg.Enabled == true
+        AutoClaim = claimCfg.Enabled == true,
+        AutoEvent = eventCfg.Enabled == true
     }
 end
 
@@ -261,6 +279,9 @@ local function loadConfig()
     end
     if type(data.AutoClaim) == "boolean" then
         claimCfg.Enabled = data.AutoClaim
+    end
+    if type(data.AutoEvent) == "boolean" then
+        eventCfg.Enabled = data.AutoEvent
     end
 end
 
@@ -933,6 +954,316 @@ task.spawn(function()
     end
 end)
 
+local lastFrostShot = 0
+local lastGlobeShot = 0
+local lastStompKey = nil
+local lastDodgeMove = 0
+
+local cachedPlanRaw, cachedPlan = nil, nil
+local cachedActRaw, cachedAct = nil, nil
+local cachedYetiActRaw, cachedYetiAct = nil, nil
+
+local function decodeEventAttr(attrName, lastRaw, lastVal)
+    local raw = ReplicatedStorage:GetAttribute(attrName)
+    if raw == lastRaw then
+        return lastRaw, lastVal
+    end
+    if type(raw) ~= "string" or raw == "" then
+        return raw, nil
+    end
+    local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not ok then
+        reportError("AutoEvent", decoded)
+        return raw, nil
+    end
+    return raw, type(decoded) == "table" and decoded or nil
+end
+
+local function pointInCircleXZ(x, z, cx, cz, r)
+    local dx, dz = x - cx, z - cz
+    return (dx * dx + dz * dz) <= (r * r)
+end
+
+local function pointInLaneXZ(x, z, lane, pad)
+    local x1, z1, x2, z2, width = lane[1], lane[2], lane[3], lane[4], lane[5]
+    if not (x1 and z1 and x2 and z2 and width) then return false end
+
+    local vx, vz = x2 - x1, z2 - z1
+    local lenSq = vx * vx + vz * vz
+    local halfW = (width * 0.5) + (pad or 0)
+
+    if lenSq < 1e-4 then
+        return pointInCircleXZ(x, z, x1, z1, halfW)
+    end
+
+    local t = ((x - x1) * vx + (z - z1) * vz) / lenSq
+    t = math.clamp(t, -0.15, 1.15)
+    local px, pz = x1 + vx * t, z1 + vz * t
+    return pointInCircleXZ(x, z, px, pz, halfW)
+end
+
+local function isPosSafeXZ(x, z, circles, lane, pad)
+    for _, c in ipairs(circles) do
+        if pointInCircleXZ(x, z, c[1], c[2], c[3] + pad) then
+            return false
+        end
+    end
+    if lane and pointInLaneXZ(x, z, lane, pad) then
+        return false
+    end
+    return true
+end
+
+local function stepSnowGlobeDodge(state)
+    if not eventCfg.SnowGlobeDodge then return end
+
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum and hum.Health > 0) then return end
+
+    local nowServer = Clock.now()
+    local stunUntil = LocalPlayer:GetAttribute("SnowGlobeStunUntil")
+    if type(stunUntil) == "number" and nowServer < stunUntil then return end
+
+    cachedPlanRaw, cachedPlan = decodeEventAttr("SnowGlobePlan", cachedPlanRaw, cachedPlan)
+    local act
+    if state == "Boss" then
+        cachedActRaw, cachedAct = decodeEventAttr("SnowGlobeAct", cachedActRaw, cachedAct)
+        act = cachedAct
+    else
+        cachedYetiActRaw, cachedYetiAct = decodeEventAttr("SnowGlobeYetiAct", cachedYetiActRaw, cachedYetiAct)
+        act = cachedYetiAct
+    end
+    if not act then return end
+
+    local myPos = hrp.Position
+
+    if act.Kind == "stomp" and type(act.From) == "table" and act.Hit and act.Speed and act.Max then
+        local actKey = tostring(act.N or act.Hit)
+        if lastStompKey ~= actKey and nowServer < (act.Hit + act.Max / act.Speed) then
+            local dx = myPos.X - act.From[1]
+            local dz = myPos.Z - act.From[2]
+            local dist = math.sqrt(dx * dx + dz * dz)
+            local eta = (act.Hit + dist / act.Speed) - nowServer
+            if eta <= 0.38 and eta >= -0.08 then
+                lastStompKey = actKey
+                hum.Jump = true
+            end
+        end
+        return
+    end
+
+    local circles = {}
+    local lane = nil
+    local soonest = math.huge
+
+    if type(act.Spots) == "table" and act.Hit and act.R and nowServer < act.Hit then
+        soonest = math.min(soonest, act.Hit - nowServer)
+        for _, s in ipairs(act.Spots) do
+            table.insert(circles, { s[1], s[2], act.R })
+        end
+    end
+
+    if type(act.Hits) == "table" and act.R then
+        for _, h in ipairs(act.Hits) do
+            local hitAt = h[1]
+            if hitAt and (hitAt - 1.6) <= nowServer and nowServer < hitAt then
+                soonest = math.min(soonest, hitAt - nowServer)
+                table.insert(circles, { h[2], h[3], act.R })
+            end
+        end
+    end
+
+    if act.Kind == "charge" and type(act.Lane) == "table" and act.Hit and nowServer < act.Hit then
+        lane = act.Lane
+        soonest = math.min(soonest, (act.Go or act.Hit) - nowServer)
+    end
+
+    if #circles == 0 and not lane then return end
+    if isPosSafeXZ(myPos.X, myPos.Z, circles, lane, 2.5) then return end
+
+    local cx, cz, maxR = myPos.X, myPos.Z, 55
+    if cachedPlan and type(cachedPlan.Centre) == "table" then
+        cx = cachedPlan.Centre[1]
+        cz = cachedPlan.Centre[3]
+        maxR = math.max(12, (cachedPlan.Radius or 60) - 7)
+    end
+
+    local bestX, bestZ, bestDistSq = nil, nil, math.huge
+    for _, stepR in ipairs({ 10, 18, 28, 40 }) do
+        for i = 0, 15 do
+            local ang = (i / 16) * math.pi * 2
+            local tx = myPos.X + math.cos(ang) * stepR
+            local tz = myPos.Z + math.sin(ang) * stepR
+
+            local dcx, dcz = tx - cx, tz - cz
+            if (dcx * dcx + dcz * dcz) <= (maxR * maxR) then
+                if isPosSafeXZ(tx, tz, circles, lane, 4.5) then
+                    local dSq = (tx - myPos.X) ^ 2 + (tz - myPos.Z) ^ 2
+                    if dSq < bestDistSq then
+                        bestDistSq = dSq
+                        bestX, bestZ = tx, tz
+                    end
+                end
+            end
+        end
+        if bestX then break end
+    end
+
+    if not bestX then return end
+
+    local safePos = Vector3.new(bestX, myPos.Y, bestZ)
+    if soonest <= 0.35 then
+        hrp.CFrame = CFrame.new(safePos) * hrp.CFrame.Rotation
+    elseif (os.clock() - lastDodgeMove) >= 0.12 then
+        lastDodgeMove = os.clock()
+        hum:MoveTo(safePos)
+    end
+end
+
+local function isAliveSnowGlobeYeti(model)
+    if not (model and model.Parent and model:IsA("Model")) then return false end
+    if model:GetAttribute("YetiId") == nil then return false end
+
+    local hp = model:FindFirstChild("Hp")
+    if not (hp and hp:IsA("BillboardGui") and hp.Enabled) then
+        return false
+    end
+
+    for _, part in ipairs(model:GetDescendants()) do
+        if part:IsA("BasePart") and part.CanQuery then
+            return true
+        end
+    end
+    return false
+end
+
+local function stepSnowGlobe(now)
+    if not eventCfg.SnowGlobe then return false end
+
+    local state = ReplicatedStorage:GetAttribute("SnowGlobeState")
+    if state ~= "Waves" and state ~= "Boss" then
+        return false
+    end
+
+    stepSnowGlobeDodge(state)
+
+    local stunUntil = LocalPlayer:GetAttribute("SnowGlobeStunUntil")
+    if type(stunUntil) == "number" and Clock.now() < stunUntil then
+        return true
+    end
+
+    if (now - lastGlobeShot) < (eventCfg.SnowGlobeCooldown or 0.18) then
+        return true
+    end
+
+    local hitRemote = Remotes:FindFirstChild("SnowGlobeHit")
+    local arena = Workspace:FindFirstChild("SnowGlobeLocal")
+    if not (hitRemote and arena) then
+        return true
+    end
+
+    if state == "Waves" or eventCfg.SnowGlobeHitBossYetis then
+        local targetId = nil
+        local bestPriority = -1
+
+        for _, model in ipairs(arena:GetChildren()) do
+            if isAliveSnowGlobeYeti(model) then
+                local id = model:GetAttribute("YetiId")
+                local prio = 1
+                if model.Name == "Bug" then
+                    prio = 3
+                elseif model:FindFirstChildWhichIsA("PointLight", true) then
+                    prio = 4
+                end
+                if prio > bestPriority then
+                    bestPriority = prio
+                    targetId = id
+                end
+            end
+        end
+
+        if targetId ~= nil then
+            lastGlobeShot = now
+            local okHit, errHit = pcall(hitRemote.FireServer, hitRemote, "Yeti", targetId)
+            if not okHit then
+                reportError("AutoEvent", errHit)
+            end
+            return true
+        end
+    end
+
+    if state == "Boss" then
+        local golem = arena:FindFirstChild("Golem") or arena:FindFirstChild("SnowGlobeGolem")
+        if golem or ReplicatedStorage:GetAttribute("SnowGlobeAct") ~= nil then
+            local hitCore = ReplicatedStorage:GetAttribute("SnowGlobeCore") == true
+                or ReplicatedStorage:GetAttribute("SnowGlobeDown") == true
+            lastGlobeShot = now
+            local okBoss, errBoss = pcall(hitRemote.FireServer, hitRemote, "Boss", hitCore)
+            if not okBoss then
+                reportError("AutoEvent", errBoss)
+            end
+        end
+    end
+
+    return true
+end
+
+local function stepFrostFlyers(now)
+    if not eventCfg.FrostFlyers then return end
+    if WorldEvent.active() or LocalPlayer:GetAttribute("AfkTraining") then return end
+
+    local tagged = CollectionService:GetTagged("ShotTarget")
+    if #tagged == 0 then return end
+
+    local bestPart = nil
+    for _, part in ipairs(tagged) do
+        if part:IsA("BasePart")
+            and part:IsDescendantOf(Workspace)
+            and part:GetAttribute("FlyerId") ~= nil
+            and ScopeReach.canShoot(LocalPlayer, part.Position.Z) then
+            bestPart = part
+            break
+        end
+    end
+
+    if not bestPart then return end
+
+    local gap = tonumber(bestPart:GetAttribute("ShotGap")) or (eventCfg.FrostCooldown or 0.40)
+    if (now - lastFrostShot) < gap then return end
+
+    if eventCfg.FrostAutoGoToLine and not LocalPlayer:GetAttribute("OnScopeLine") then
+        if standOnScopeLine() then
+            task.wait(0.5)
+        end
+    end
+
+    local hitPos = bestPart.Position
+    lastFrostShot = os.clock()
+    local okFx, errFx = pcall(ShotFx.FireServer, ShotFx, hitPos)
+    if not okFx then
+        reportError("AutoEvent", errFx)
+    end
+    local okTgt, errTgt = pcall(ShotTarget.FireServer, ShotTarget, bestPart, hitPos)
+    if not okTgt then
+        reportError("AutoEvent", errTgt)
+    end
+end
+
+task.spawn(function()
+    while running do
+        if eventCfg.Enabled then
+            local now = os.clock()
+            local inSnowGlobe = stepSnowGlobe(now)
+            if not inSnowGlobe then
+                stepFrostFlyers(now)
+            end
+        end
+        task.wait(eventCfg.PollInterval or 0.05)
+    end
+end)
+
 local Window = SyntaxisLib:CreateWindow({
     Title = "Syntaxis",
     GameName = "Snipe For Animals",
@@ -1151,7 +1482,19 @@ local TglAutoClaim = CatRewards:CreateToggle(
     end
 )
 
-local CatConfig = FarmTab:CreateCategory("Config", false, 5)
+local CatEvents = FarmTab:CreateCategory("Events", false, 5)
+
+local TglAutoEvent = CatEvents:CreateToggle(
+    "Auto Event",
+    "Automatically participates in events and dodges attacks",
+    eventCfg.Enabled,
+    function(val)
+        eventCfg.Enabled = val
+        saveConfig()
+    end
+)
+
+local CatConfig = FarmTab:CreateCategory("Config", false, 6)
 
 CatConfig:CreateButton(
     "Save Config",
@@ -1192,6 +1535,7 @@ CatConfig:CreateButton(
         sellCfg.Enabled = false
         sellCfg.KeepMutations = false
         claimCfg.Enabled = false
+        eventCfg.Enabled = false
         uiConfig.Theme = "Sapphire"
         uiConfig.Transparency = 0
 
@@ -1208,6 +1552,7 @@ CatConfig:CreateButton(
         TglAutoSell:SetValue(false, false)
         TglKeepMutations:SetValue(false, false)
         TglAutoClaim:SetValue(false, false)
+        TglAutoEvent:SetValue(false, false)
 
         exitScopeIfActive()
         leaveAfkStation()
