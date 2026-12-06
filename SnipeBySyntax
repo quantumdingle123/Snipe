@@ -1,0 +1,1062 @@
+local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+local cleanupKeys = {
+    "SyntaxisHubCleanup",
+    "AutoTrainCleanup",
+    "AutoDummyUpgradeCleanup",
+    "AutoGunUpgradeCleanup",
+    "AutoFarmUpgradeCleanup",
+    "AutoBestPetsCleanup",
+    "AutoSellCleanup",
+    "AutoClaimCleanup",
+    "AutoSnipeCleanup"
+}
+for _, key in ipairs(cleanupKeys) do
+    if type(env[key]) == "function" then
+        pcall(env[key])
+    end
+end
+
+local lastWarnTimes = {}
+local function reportError(tag, err)
+    local msg = tostring(err)
+    local key = tag .. ":" .. msg
+    local now = os.clock()
+    if lastWarnTimes[key] and (now - lastWarnTimes[key]) < 5 then
+        return
+    end
+    lastWarnTimes[key] = now
+    warn("[Syntaxis Error][" .. tag .. "] " .. msg)
+end
+
+local SyntaxisLib = loadstring(game:HttpGet("https://raw.githubusercontent.com/quantumdingle123/GUILib/main/SyntaxisLib.lua"))()
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Client = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client")
+
+local AfkStation = require(Shared:WaitForChild("AfkStation"))
+local AnimalIndex = require(Shared:WaitForChild("AnimalIndex"))
+local Eggs = require(Shared:WaitForChild("Eggs"))
+local Farm = require(Shared:WaitForChild("Farm"))
+local GunShop = require(Shared:WaitForChild("GunShop"))
+local Herd = require(Shared:WaitForChild("Herd"))
+local Pets = require(Shared:WaitForChild("Pets"))
+local Quests = require(Shared:WaitForChild("Quests"))
+local ScopeReach = require(Shared:WaitForChild("ScopeReach"))
+local WorldEvent = require(Shared:WaitForChild("WorldEvent"))
+
+local Inventory = require(Client:WaitForChild("Inventory"))
+local LuckySnipeSwitch = require(Client:WaitForChild("LuckySnipeSwitch"))
+local Scope = require(Client:WaitForChild("Scope"))
+local ShotCutscene = require(Client:WaitForChild("ShotCutscene"))
+
+local AfkBoost = Remotes:WaitForChild("AfkBoost")
+local AfkLeave = Remotes:WaitForChild("AfkLeave")
+local AfkUpgrade = Remotes:WaitForChild("AfkUpgrade")
+local BountyRemote = Remotes:WaitForChild("Bounty")
+local ClaimTrailRemote = Remotes:WaitForChild("ClaimTrail")
+local EggAction = Remotes:WaitForChild("EggAction")
+local EggState = Remotes:WaitForChild("EggState")
+local FarmUpgrade = Remotes:WaitForChild("FarmUpgrade")
+local FreeChestClaim = Remotes:WaitForChild("FreeChestClaim")
+local GunShopBuy = Remotes:WaitForChild("GunShopBuy")
+local GunShopEquip = Remotes:WaitForChild("GunShopEquip")
+local HerdRefused = Remotes:WaitForChild("HerdRefused")
+local HerdShoot = Remotes:WaitForChild("HerdShoot")
+local ShotFx = Remotes:WaitForChild("ShotFx")
+
+env.autotrain = {
+    Enabled = false,
+    AutoEnterStation = true,
+    PreferAdminStation = true,
+    AutoQTE = true,
+    MinTapDelay = 0.35,
+    MaxTapDelay = 0.90,
+    CheckInterval = 1.0,
+    DurationValue = 5,
+    DurationUnit = "Minutes"
+}
+
+env.autosnipe = {
+    Enabled = false,
+    AutoGoToLine = true,
+    MinCash = 0,
+    ShotCooldown = 0.55,
+    CheckInterval = 0.2,
+    DurationValue = 5,
+    DurationUnit = "Minutes"
+}
+
+env.autodummyupgrade = {
+    Enabled = false,
+    CheckInterval = 1.0
+}
+
+env.autogunupgrade = {
+    Enabled = false,
+    AutoEquip = true,
+    AutoMoveToShop = true,
+    CheckInterval = 1.5
+}
+
+env.autofarmupgrade = {
+    Enabled = false,
+    AutoMoveToBoard = true,
+    CheckInterval = 1.5
+}
+
+env.autobestpets = {
+    Enabled = false,
+    Cooldown = 1.0
+}
+
+env.autosell = {
+    Enabled = false,
+    KeepMutations = false,
+    SellDelay = 0.15,
+    Cooldown = 1.5
+}
+
+env.autoclaim = {
+    Enabled = false,
+    ClaimBounties = true,
+    ClaimIndexTrails = true,
+    ClaimFreeChest = true,
+    CheckInterval = 2.0
+}
+
+local trainCfg = env.autotrain
+local snipeCfg = env.autosnipe
+local dummyCfg = env.autodummyupgrade
+local gunCfg = env.autogunupgrade
+local farmCfg = env.autofarmupgrade
+local bestPetsCfg = env.autobestpets
+local sellCfg = env.autosell
+local claimCfg = env.autoclaim
+
+local UNIT_MULTIPLIERS = {
+    Seconds = 1,
+    Minutes = 60,
+    Hours = 3600
+}
+
+local rng = Random.new()
+local running = true
+local conns = {}
+local activeScheduleTask = nil
+local schedulePaused = false
+local inAdminStation = false
+local Island = nil
+
+local function getDurationSeconds(value, unit)
+    local mult = UNIT_MULTIPLIERS[unit] or 60
+    local num = tonumber(value) or 5
+    return math.max(1, math.floor(num * mult + 0.5))
+end
+
+local function isShootAllowed()
+    if not (running and snipeCfg.Enabled) then
+        return false
+    end
+    if schedulePaused then
+        return false
+    end
+    if trainCfg.Enabled then
+        return activeScheduleTask == "Auto Shoot"
+    end
+    return true
+end
+
+local function isTrainAllowed()
+    if not (running and trainCfg.Enabled) then
+        return false
+    end
+    if schedulePaused then
+        return false
+    end
+    if snipeCfg.Enabled then
+        return activeScheduleTask == "Auto Train"
+    end
+    return true
+end
+
+local function leaveAfkStation()
+    inAdminStation = false
+    if LocalPlayer:GetAttribute("AfkTraining") == true then
+        local ok, err = pcall(AfkLeave.FireServer, AfkLeave)
+        if not ok then
+            reportError("AutoTrain", err)
+        end
+    end
+end
+
+local function exitScopeIfActive()
+    if Scope and type(Scope.isActive) == "function" and Scope.isActive() then
+        local ok, err = pcall(Scope.exit)
+        if not ok then
+            reportError("AutoShoot", err)
+        end
+    end
+end
+
+local function applyActiveTask(taskName)
+    activeScheduleTask = taskName
+    if taskName == "Auto Shoot" then
+        leaveAfkStation()
+    elseif taskName == "Auto Train" then
+        exitScopeIfActive()
+    end
+end
+
+local function rebuildSchedule()
+    if not Island then return end
+    local tasks = {}
+    local bothEnabled = snipeCfg.Enabled and trainCfg.Enabled
+
+    if snipeCfg.Enabled then
+        table.insert(tasks, {
+            Name = "Auto Shoot",
+            Duration = bothEnabled and getDurationSeconds(snipeCfg.DurationValue, snipeCfg.DurationUnit) or nil,
+            OnStart = function()
+                applyActiveTask("Auto Shoot")
+            end,
+            OnEnd = function()
+                exitScopeIfActive()
+            end
+        })
+    end
+
+    if trainCfg.Enabled then
+        table.insert(tasks, {
+            Name = "Auto Train",
+            Duration = bothEnabled and getDurationSeconds(trainCfg.DurationValue, trainCfg.DurationUnit) or nil,
+            OnStart = function()
+                applyActiveTask("Auto Train")
+            end,
+            OnEnd = function()
+                leaveAfkStation()
+            end
+        })
+    end
+
+    if #tasks == 0 then
+        activeScheduleTask = nil
+        schedulePaused = false
+        Island:SetQueue({}, false)
+        Island:Stop()
+        return
+    end
+
+    schedulePaused = false
+    Island:SetQueue(tasks, true)
+    local st = Island:GetState()
+    if st and st.CurrentTask then
+        applyActiveTask(st.CurrentTask)
+    else
+        applyActiveTask(tasks[1].Name)
+    end
+end
+
+local function triggerTap(tapFrame)
+    if not (isTrainAllowed() and trainCfg.AutoQTE) then return end
+    if not (tapFrame and tapFrame.Name == "Tap") then return end
+
+    local delayTime = rng:NextNumber(trainCfg.MinTapDelay or 0.35, trainCfg.MaxTapDelay or 0.90)
+    task.delay(delayTime, function()
+        if not (isTrainAllowed() and trainCfg.AutoQTE) then return end
+        if not (tapFrame and tapFrame.Parent) then return end
+
+        local btn = tapFrame:FindFirstChild("Button")
+        if btn and btn:IsA("GuiButton") and btn.Active and type(firesignal) == "function" then
+            local ok, err = pcall(firesignal, btn.Activated)
+            if not ok then
+                reportError("AutoTrain", err)
+            end
+        else
+            local ok, err = pcall(AfkBoost.FireServer, AfkBoost)
+            if not ok then
+                reportError("AutoTrain", err)
+            end
+        end
+    end)
+end
+
+local function watchAfkGui(gui)
+    if not (gui and gui.Name == "AfkStation") then return end
+    for _, ch in ipairs(gui:GetChildren()) do
+        if ch.Name == "Tap" then
+            triggerTap(ch)
+        end
+    end
+    table.insert(conns, gui.ChildAdded:Connect(function(ch)
+        if ch.Name == "Tap" then
+            triggerTap(ch)
+        end
+    end))
+end
+
+local pg = LocalPlayer:WaitForChild("PlayerGui")
+local existingAfkGui = pg:FindFirstChild("AfkStation")
+if existingAfkGui then
+    watchAfkGui(existingAfkGui)
+end
+table.insert(conns, pg.ChildAdded:Connect(watchAfkGui))
+
+local function getZoneCFrame(model)
+    if not (model and model.Parent) then return nil end
+    local origin = model:GetAttribute("Origin")
+    if typeof(origin) == "CFrame" then
+        return origin + Vector3.new(0, 3, 0)
+    end
+    local zone = model:FindFirstChild("Zone")
+    if zone then
+        if zone:IsA("BasePart") then
+            return zone.CFrame + Vector3.new(0, 3, 0)
+        elseif zone:IsA("Model") then
+            local ok, cf = pcall(zone.GetBoundingBox, zone)
+            if ok and cf then
+                return cf + Vector3.new(0, 3, 0)
+            elseif not ok then
+                reportError("AutoTrain", cf)
+            end
+        end
+    end
+    return nil
+end
+
+local function findBestStation()
+    if trainCfg.PreferAdminStation then
+        local admin = Workspace:FindFirstChild("AdminAfkStation")
+        if admin and not admin:GetAttribute("Leaving") then
+            local cf = getZoneCFrame(admin)
+            if cf then return cf, true end
+        end
+    end
+
+    local stations = Workspace:FindFirstChild("AfkStations")
+    if stations then
+        for _, st in ipairs(stations:GetChildren()) do
+            if st:GetAttribute("Owner") == LocalPlayer.UserId
+                and not st:GetAttribute("Admin")
+                and (st:GetAttribute("Level") or 0) > 0 then
+                local cf = getZoneCFrame(st)
+                if cf then return cf, false end
+            end
+        end
+    end
+    return nil, false
+end
+
+task.spawn(function()
+    while running do
+        if isTrainAllowed() and trainCfg.AutoEnterStation then
+            local char = LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local targetCF, isAdmin = findBestStation()
+                local isTraining = LocalPlayer:GetAttribute("AfkTraining") == true
+
+                if isTraining and isAdmin and not inAdminStation then
+                    local ok, err = pcall(AfkLeave.FireServer, AfkLeave)
+                    if not ok then
+                        reportError("AutoTrain", err)
+                    end
+                    task.wait(0.8)
+                elseif not isTraining and targetCF then
+                    inAdminStation = isAdmin
+                    hrp.CFrame = targetCF
+                    task.wait(2.2)
+                end
+            end
+        end
+        task.wait(trainCfg.CheckInterval or 1.0)
+    end
+end)
+
+local lastShot = 0
+local backoffUntil = 0
+
+table.insert(conns, HerdRefused.OnClientEvent:Connect(function(_, reason)
+    if reason == "Wait" then
+        backoffUntil = os.clock() + 1.0
+    elseif reason == "Event" then
+        backoffUntil = os.clock() + 3.0
+    end
+end))
+
+local function standOnScopeLine()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local lines = ScopeReach.lines()
+    local zone = lines and lines[1]
+    if not zone then return false end
+
+    local pos, facing = ScopeReach.lineOf(zone)
+    if (hrp.Position - pos).Magnitude > 6 then
+        hrp.CFrame = CFrame.lookAt(pos + Vector3.new(0, 3, 0), pos + Vector3.new(0, 3, 0) + facing)
+        return true
+    end
+    return false
+end
+
+local function getTargetHitPos(model)
+    local hb = model:FindFirstChild("Hitbox")
+    if hb and hb:IsA("BasePart") then
+        return hb.Position
+    end
+    local ok, cf = pcall(model.GetBoundingBox, model)
+    return (ok and cf and cf.Position) or model:GetPivot().Position
+end
+
+local function findHighestValueTarget()
+    local herdView = Workspace:FindFirstChild("HerdView")
+    if not herdView then return nil end
+
+    local bestModel, bestId = nil, nil
+    local bestCash, bestOdds = -1, -1
+
+    for _, model in ipairs(herdView:GetChildren()) do
+        if model:IsA("Model") then
+            local herdId = model:GetAttribute("HerdId")
+            if herdId and Eggs.isAnimal(model.Name) then
+                local pos = model:GetPivot().Position
+                if ScopeReach.canShoot(LocalPlayer, pos.Z) then
+                    local cash = Eggs.petCash(model.Name) or 0
+                    if cash >= (snipeCfg.MinCash or 0) then
+                        local odds = Herd.catchOdds(model.Name, 1, nil) or 1
+                        if (cash > bestCash) or (cash == bestCash and odds > bestOdds) then
+                            bestModel = model
+                            bestId = herdId
+                            bestCash = cash
+                            bestOdds = odds
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestModel, bestId
+end
+
+task.spawn(function()
+    while running do
+        local now = os.clock()
+        if isShootAllowed()
+            and now >= backoffUntil
+            and (now - lastShot) >= (snipeCfg.ShotCooldown or 0.55)
+            and not WorldEvent.active()
+            and not ShotCutscene.isPlaying()
+            and not LocalPlayer:GetAttribute("AfkTraining") then
+
+            if snipeCfg.AutoGoToLine and not LocalPlayer:GetAttribute("OnScopeLine") then
+                if standOnScopeLine() then
+                    task.wait(0.6)
+                end
+            end
+
+            local model, herdId = findHighestValueTarget()
+            if model and herdId then
+                local hitPos = getTargetHitPos(model)
+                local useLucky = LuckySnipeSwitch.isOn()
+                lastShot = os.clock()
+                local okFx, errFx = pcall(ShotFx.FireServer, ShotFx, hitPos)
+                if not okFx then
+                    reportError("AutoShoot", errFx)
+                end
+                local okShoot, errShoot = pcall(HerdShoot.FireServer, HerdShoot, herdId, useLucky)
+                if not okShoot then
+                    reportError("AutoShoot", errShoot)
+                end
+            end
+        end
+        task.wait(snipeCfg.CheckInterval or 0.2)
+    end
+end)
+
+task.spawn(function()
+    while running do
+        if dummyCfg.Enabled then
+            local curLevel = AfkStation.level(LocalPlayer)
+            local nextLevel = AfkStation.after(curLevel)
+            if nextLevel then
+                local money = LocalPlayer:GetAttribute("Money") or 0
+                if money >= nextLevel.Price then
+                    local ok, err = pcall(AfkUpgrade.FireServer, AfkUpgrade)
+                    if not ok then
+                        reportError("AutoDummyUpgrade", err)
+                    end
+                    task.wait(0.5)
+                end
+            end
+        end
+        task.wait(dummyCfg.CheckInterval or 1.0)
+    end
+end)
+
+local function findShopPad()
+    for _, inst in ipairs(CollectionService:GetTagged(GunShop.PadTag)) do
+        if inst:IsA("BasePart") and inst:IsDescendantOf(workspace) then
+            return inst
+        end
+    end
+    return nil
+end
+
+local function findBestAffordableUnowned()
+    local owned = GunShop.owned(LocalPlayer)
+    local money = LocalPlayer:GetAttribute("Money") or 0
+    local bestGun = nil
+
+    for _, raw in ipairs(GunShop.Guns) do
+        local gun = GunShop.ById[raw[1]]
+        if gun and not owned[gun.Id] then
+            local price = GunShop.price(LocalPlayer, gun)
+            if money >= price then
+                if not bestGun or gun.Order > bestGun.Order then
+                    bestGun = gun
+                end
+            end
+        end
+    end
+
+    return bestGun
+end
+
+task.spawn(function()
+    while running do
+        if gunCfg.Enabled then
+            local gun = findBestAffordableUnowned()
+            if gun then
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local pad = findShopPad()
+                local savedCF = nil
+
+                local canBuy = true
+                if pad and hrp and (hrp.Position - pad.Position).Magnitude > (GunShop.ServerReach - 2) then
+                    if gunCfg.AutoMoveToShop and not LocalPlayer:GetAttribute("AfkTraining") then
+                        savedCF = hrp.CFrame
+                        hrp.CFrame = pad.CFrame + Vector3.new(0, 3.5, 0)
+                        task.wait(0.25)
+                    else
+                        canBuy = false
+                    end
+                end
+
+                if canBuy then
+                    local okBuy, errBuy = pcall(GunShopBuy.FireServer, GunShopBuy, gun.Id)
+                    if not okBuy then
+                        reportError("AutoGunUpgrade", errBuy)
+                    end
+                    task.wait(0.35)
+                    if gunCfg.AutoEquip and LocalPlayer:GetAttribute("GunId") ~= gun.Id then
+                        local okEq, errEq = pcall(GunShopEquip.FireServer, GunShopEquip, gun.Id)
+                        if not okEq then
+                            reportError("AutoGunUpgrade", errEq)
+                        end
+                    end
+                    if savedCF and hrp and hrp.Parent then
+                        task.wait(0.15)
+                        hrp.CFrame = savedCF
+                    end
+                end
+            end
+        end
+        task.wait(gunCfg.CheckInterval or 1.5)
+    end
+end)
+
+local function findMyFarm()
+    local farms = Workspace:FindFirstChild("Farms")
+    if not farms then return nil end
+    for _, farm in ipairs(farms:GetChildren()) do
+        if farm:IsA("Model") and farm:GetAttribute("Owner") == LocalPlayer.UserId then
+            return farm
+        end
+    end
+    return nil
+end
+
+local function getUpgradeScreen(farm)
+    local upg = farm and farm:FindFirstChild("Upgrade")
+    local screen = upg and upg:FindFirstChild("Screen")
+    return (screen and screen:IsA("BasePart")) and screen or nil
+end
+
+task.spawn(function()
+    while running do
+        if farmCfg.Enabled then
+            local farm = findMyFarm()
+            if farm then
+                local level = farm:GetAttribute("Level") or 1
+                local maxLevel = farm:GetAttribute("MaxLevel") or 1
+                if level < maxLevel then
+                    local nextPrice = Farm.Prices and Farm.Prices[level + 1]
+                    local money = LocalPlayer:GetAttribute("Money") or 0
+
+                    if type(nextPrice) == "number" and money >= nextPrice then
+                        local char = LocalPlayer.Character
+                        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                        local screen = getUpgradeScreen(farm)
+                        local savedCF = nil
+
+                        if farmCfg.AutoMoveToBoard
+                            and screen and hrp
+                            and not LocalPlayer:GetAttribute("AfkTraining")
+                            and (hrp.Position - screen.Position).Magnitude > 18 then
+                            savedCF = hrp.CFrame
+                            hrp.CFrame = screen.CFrame * CFrame.new(0, 0, -4) + Vector3.new(0, 2, 0)
+                            task.wait(0.25)
+                        end
+
+                        local okUpg, errUpg = pcall(FarmUpgrade.FireServer, FarmUpgrade)
+                        if not okUpg then
+                            reportError("AutoFarmUpgrade", errUpg)
+                        end
+
+                        if savedCF and hrp and hrp.Parent then
+                            task.wait(0.2)
+                            hrp.CFrame = savedCF
+                        end
+                        task.wait(0.5)
+                    end
+                end
+            end
+        end
+        task.wait(farmCfg.CheckInterval or 1.5)
+    end
+end)
+
+local lastEquipBestSent = 0
+
+local function needsEquipBest(state)
+    if type(state) ~= "table" or type(state.Pets) ~= "table" or #state.Pets == 0 then
+        return false
+    end
+
+    local maxSlots = math.max(state.MaxEquipped or 0, Eggs.maxEquipped(LocalPlayer))
+    if maxSlots <= 0 then
+        return false
+    end
+
+    local ranked = table.clone(state.Pets)
+    table.sort(ranked, Pets.byRank)
+
+    local targetCount = math.min(#ranked, maxSlots)
+    for i = 1, targetCount do
+        if not ranked[i].Equipped then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function checkAndEquipBest(state)
+    if not (running and bestPetsCfg.Enabled) then return end
+    local now = os.clock()
+    if (now - lastEquipBestSent) < (bestPetsCfg.Cooldown or 1.0) then return end
+
+    if needsEquipBest(state or Inventory.state) then
+        lastEquipBestSent = now
+        local ok, err = pcall(EggAction.FireServer, EggAction, "EquipBest")
+        if not ok then
+            reportError("AutoBestPets", err)
+        end
+    end
+end
+
+local sellingPets = false
+local lastSellRun = 0
+
+local function getUnworthyIds(st)
+    if type(st) ~= "table" or type(st.Pets) ~= "table" or #st.Pets == 0 then
+        return {}
+    end
+
+    local maxSlots = math.max(st.MaxEquipped or 0, Eggs.maxEquipped(LocalPlayer))
+    if maxSlots <= 0 then
+        return {}
+    end
+
+    local ranked = table.clone(st.Pets)
+    table.sort(ranked, Pets.byRank)
+
+    local toSell = {}
+    for i = maxSlots + 1, #ranked do
+        local pet = ranked[i]
+        if not pet.Equipped and not pet.Limited then
+            if not sellCfg.KeepMutations or not pet.Mutation then
+                table.insert(toSell, pet.Id)
+            end
+        end
+    end
+
+    return toSell
+end
+
+local function trySellPets(state)
+    if not (running and sellCfg.Enabled) or sellingPets then return end
+    local now = os.clock()
+    if (now - lastSellRun) < (sellCfg.Cooldown or 1.5) then return end
+
+    local toSell = getUnworthyIds(state or Inventory.state)
+    if #toSell == 0 then return end
+
+    sellingPets = true
+    lastSellRun = now
+
+    task.spawn(function()
+        for _, id in ipairs(toSell) do
+            if not (running and sellCfg.Enabled) then break end
+            local ok, err = pcall(EggAction.FireServer, EggAction, "Sell", id)
+            if not ok then
+                reportError("AutoSell", err)
+            end
+            task.wait(sellCfg.SellDelay or 0.15)
+        end
+        sellingPets = false
+    end)
+end
+
+table.insert(conns, EggState.OnClientEvent:Connect(function(newState)
+    task.defer(checkAndEquipBest, newState)
+    task.defer(trySellPets, newState)
+end))
+
+table.insert(conns, LocalPlayer:GetAttributeChangedSignal("FarmLevel"):Connect(function()
+    task.delay(0.3, checkAndEquipBest)
+end))
+
+local chestTried = false
+
+local function checkBounties()
+    if not (running and claimCfg.Enabled and claimCfg.ClaimBounties) then return end
+    if (LocalPlayer:GetAttribute("ReachStage") or 1) < (Quests.UnlockStage or 1) then return end
+
+    local raw = LocalPlayer:GetAttribute(Quests.Attribute)
+    if type(raw) ~= "string" or raw == "" then return end
+
+    local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not ok then
+        reportError("AutoClaim", data)
+        return
+    end
+    if not (type(data) == "table" and type(data.Slots) == "table") then return end
+
+    local done = 0
+    for _, slot in pairs(data.Slots) do
+        if type(slot) == "table" and (slot.Got or 0) >= (slot.Goal or math.huge) then
+            done += 1
+        end
+    end
+
+    local claimed = data.Claimed or 0
+    if claimed < #Quests.Rewards and claimed < done then
+        local okRem, errRem = pcall(BountyRemote.FireServer, BountyRemote, "Reward", claimed + 1)
+        if not okRem then
+            reportError("AutoClaim", errRem)
+        end
+    end
+end
+
+local function checkIndexTrails()
+    if not (running and claimCfg.Enabled and claimCfg.ClaimIndexTrails) then return end
+    local claimable = AnimalIndex.claimable(LocalPlayer)
+    if type(claimable) ~= "table" then return end
+
+    for stageName, isReady in pairs(claimable) do
+        if isReady == true then
+            local ok, err = pcall(ClaimTrailRemote.FireServer, ClaimTrailRemote, stageName)
+            if not ok then
+                reportError("AutoClaim", err)
+            end
+            task.wait(0.25)
+        end
+    end
+end
+
+local function checkFreeChest()
+    if not (running and claimCfg.Enabled and claimCfg.ClaimFreeChest) then return end
+    if chestTried or LocalPlayer:GetAttribute("FreeChestClaimed") == true then return end
+    chestTried = true
+    local ok, err = pcall(FreeChestClaim.FireServer, FreeChestClaim)
+    if not ok then
+        reportError("AutoClaim", err)
+    end
+end
+
+table.insert(conns, LocalPlayer:GetAttributeChangedSignal(Quests.Attribute):Connect(function()
+    task.delay(0.2, checkBounties)
+end))
+table.insert(conns, LocalPlayer:GetAttributeChangedSignal(AnimalIndex.Attribute):Connect(function()
+    task.delay(0.2, checkIndexTrails)
+end))
+
+task.spawn(function()
+    while running do
+        if claimCfg.Enabled then
+            checkBounties()
+            checkIndexTrails()
+            checkFreeChest()
+        end
+        task.wait(claimCfg.CheckInterval or 2.0)
+    end
+end)
+
+local Window = SyntaxisLib:CreateWindow({
+    Title = "Syntaxis",
+    GameName = "Hunt Hub",
+    Theme = "Sapphire",
+    ShowLoader = true,
+    LoaderDuration = 2.4,
+    LoaderBlur = true
+})
+
+Island = SyntaxisLib:CreateScheduleIsland({
+    Window = Window,
+    HideWhenIdle = true,
+    Loop = true,
+    AutoStart = false,
+    OnTaskChanged = function(taskInfo)
+        if taskInfo and taskInfo.Name then
+            applyActiveTask(taskInfo.Name)
+        end
+    end,
+    OnPauseChanged = function(isPaused)
+        schedulePaused = (isPaused == true)
+    end
+})
+
+local FarmTab = Window:CreateTab("Farm", "Farm")
+
+local CatMain = FarmTab:CreateCategory("Main", true, 1)
+
+CatMain:CreateToggle(
+    "Auto Shoot",
+    "Automatically shoots the best animals in range",
+    snipeCfg.Enabled,
+    function(val)
+        snipeCfg.Enabled = val
+        if not val then
+            exitScopeIfActive()
+        end
+        rebuildSchedule()
+    end
+)
+
+local ShootDurationBox
+ShootDurationBox = CatMain:CreateTextbox(
+    "Shoot Duration",
+    "How long to shoot before switching",
+    "Enter number...",
+    tostring(snipeCfg.DurationValue),
+    function(text)
+        local parsed = tonumber(text)
+        if parsed and parsed > 0 then
+            snipeCfg.DurationValue = parsed
+            rebuildSchedule()
+        else
+            ShootDurationBox:SetValue(tostring(snipeCfg.DurationValue))
+        end
+    end
+)
+
+CatMain:CreateDropdown(
+    "Shoot Time Unit",
+    "Choose seconds, minutes, or hours",
+    { "Seconds", "Minutes", "Hours" },
+    snipeCfg.DurationUnit,
+    function(unit)
+        snipeCfg.DurationUnit = unit
+        rebuildSchedule()
+    end
+)
+
+CatMain:CreateSeparator()
+
+CatMain:CreateToggle(
+    "Auto Train",
+    "Automatically trains your scope for you",
+    trainCfg.Enabled,
+    function(val)
+        trainCfg.Enabled = val
+        if not val then
+            leaveAfkStation()
+        end
+        rebuildSchedule()
+        if val and isTrainAllowed() then
+            local activeAfkGui = pg:FindFirstChild("AfkStation")
+            if activeAfkGui then
+                for _, ch in ipairs(activeAfkGui:GetChildren()) do
+                    if ch.Name == "Tap" then
+                        triggerTap(ch)
+                    end
+                end
+            end
+        end
+    end
+)
+
+local TrainDurationBox
+TrainDurationBox = CatMain:CreateTextbox(
+    "Train Duration",
+    "How long to train before switching",
+    "Enter number...",
+    tostring(trainCfg.DurationValue),
+    function(text)
+        local parsed = tonumber(text)
+        if parsed and parsed > 0 then
+            trainCfg.DurationValue = parsed
+            rebuildSchedule()
+        else
+            TrainDurationBox:SetValue(tostring(trainCfg.DurationValue))
+        end
+    end
+)
+
+CatMain:CreateDropdown(
+    "Train Time Unit",
+    "Choose seconds, minutes, or hours",
+    { "Seconds", "Minutes", "Hours" },
+    trainCfg.DurationUnit,
+    function(unit)
+        trainCfg.DurationUnit = unit
+        rebuildSchedule()
+    end
+)
+
+local CatUpgrades = FarmTab:CreateCategory("Upgrades", false, 2)
+
+CatUpgrades:CreateToggle(
+    "Auto Dummy Upgrade",
+    "Automatically upgrades your training target",
+    dummyCfg.Enabled,
+    function(val)
+        dummyCfg.Enabled = val
+    end
+)
+
+CatUpgrades:CreateToggle(
+    "Auto Gun Upgrade",
+    "Automatically buys and equips better guns",
+    gunCfg.Enabled,
+    function(val)
+        gunCfg.Enabled = val
+    end
+)
+
+CatUpgrades:CreateToggle(
+    "Auto Farm Upgrade",
+    "Automatically upgrades your farm size",
+    farmCfg.Enabled,
+    function(val)
+        farmCfg.Enabled = val
+    end
+)
+
+local CatPets = FarmTab:CreateCategory("Pets", false, 3)
+
+CatPets:CreateToggle(
+    "Auto Best Pets",
+    "Automatically equips your strongest pets",
+    bestPetsCfg.Enabled,
+    function(val)
+        bestPetsCfg.Enabled = val
+        if val then
+            task.defer(checkAndEquipBest)
+        end
+    end
+)
+
+CatPets:CreateToggle(
+    "Auto Sell",
+    "Automatically sells your extra weaker pets",
+    sellCfg.Enabled,
+    function(val)
+        sellCfg.Enabled = val
+        if val then
+            task.defer(trySellPets)
+        end
+    end
+)
+
+CatPets:CreateToggle(
+    "Keep Mutations",
+    "Prevents mutated pets from being sold",
+    sellCfg.KeepMutations,
+    function(val)
+        sellCfg.KeepMutations = val
+    end
+)
+
+local CatRewards = FarmTab:CreateCategory("Rewards", false, 4)
+
+CatRewards:CreateToggle(
+    "Auto Claim",
+    "Automatically claims bounties, trails, and free chests",
+    claimCfg.Enabled,
+    function(val)
+        claimCfg.Enabled = val
+        if val then
+            task.spawn(function()
+                checkBounties()
+                checkIndexTrails()
+                checkFreeChest()
+            end)
+        end
+    end
+)
+
+Window:CreateSettingsTab("Settings", "Settings")
+Window:Initialize()
+
+local cleaned = false
+local function stopAll(destroyWindow)
+    if cleaned then return end
+    cleaned = true
+    running = false
+    sellingPets = false
+    schedulePaused = false
+    activeScheduleTask = nil
+    for i = #conns, 1, -1 do
+        local c = conns[i]
+        if c and c.Connected then pcall(c.Disconnect, c) end
+        conns[i] = nil
+    end
+    if Island and type(Island.Destroy) == "function" then
+        pcall(function()
+            Island:Destroy()
+        end)
+        Island = nil
+    end
+    if destroyWindow and Window and type(Window.Destroy) == "function" then
+        pcall(function()
+            Window:Destroy()
+        end)
+    end
+end
+
+if Window.ScreenGui then
+    table.insert(conns, Window.ScreenGui.Destroying:Connect(function()
+        stopAll(false)
+    end))
+end
+
+local cleanupFn = function()
+    stopAll(true)
+end
+for _, key in ipairs(cleanupKeys) do
+    env[key] = cleanupFn
+end
