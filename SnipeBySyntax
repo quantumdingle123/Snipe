@@ -40,26 +40,41 @@ end
 
 local SyntaxisLib = loadstring(game:HttpGet("https://raw.githubusercontent.com/quantumdingle123/GUILib/main/SyntaxisLib.lua"))()
 
+local function safeRequire(parent, name)
+    if not parent then return nil end
+    local mod = parent:FindFirstChild(name) or parent:WaitForChild(name, 5)
+    if not mod then
+        reportError("Module", "Missing module: " .. tostring(name))
+        return nil
+    end
+    local ok, res = pcall(require, mod)
+    if not ok then
+        reportError("Module", tostring(name) .. ": " .. tostring(res))
+        return nil
+    end
+    return res
+end
+
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
 local Client = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client")
 
-local AfkStation = require(Shared:WaitForChild("AfkStation"))
-local AnimalIndex = require(Shared:WaitForChild("AnimalIndex"))
-local Clock = require(Shared:WaitForChild("Clock"))
-local Eggs = require(Shared:WaitForChild("Eggs"))
-local Farm = require(Shared:WaitForChild("Farm"))
-local GunShop = require(Shared:WaitForChild("GunShop"))
-local Herd = require(Shared:WaitForChild("Herd"))
-local Pets = require(Shared:WaitForChild("Pets"))
-local Quests = require(Shared:WaitForChild("Quests"))
-local ScopeReach = require(Shared:WaitForChild("ScopeReach"))
-local WorldEvent = require(Shared:WaitForChild("WorldEvent"))
+local AfkStation = safeRequire(Shared, "AfkStation")
+local AnimalIndex = safeRequire(Shared, "AnimalIndex")
+local Clock = safeRequire(Shared, "Clock")
+local Eggs = safeRequire(Shared, "Eggs")
+local Farm = safeRequire(Shared, "Farm")
+local GunShop = safeRequire(Shared, "GunShop")
+local Herd = safeRequire(Shared, "Herd")
+local Pets = safeRequire(Shared, "Pets")
+local Quests = safeRequire(Shared, "Quests")
+local ScopeReach = safeRequire(Shared, "ScopeReach")
+local WorldEvent = safeRequire(Shared, "WorldEvent")
 
-local Inventory = require(Client:WaitForChild("Inventory"))
-local LuckySnipeSwitch = require(Client:WaitForChild("LuckySnipeSwitch"))
-local Scope = require(Client:WaitForChild("Scope"))
-local ShotCutscene = require(Client:WaitForChild("ShotCutscene"))
+local Inventory = safeRequire(Client, "Inventory")
+local LuckySnipeSwitch = safeRequire(Client, "LuckySnipeSwitch")
+local Scope = safeRequire(Client, "Scope")
+local ShotCutscene = safeRequire(Client, "ShotCutscene")
 
 local AfkBoost = Remotes:WaitForChild("AfkBoost")
 local AfkLeave = Remotes:WaitForChild("AfkLeave")
@@ -522,26 +537,102 @@ end)
 
 local lastShot = 0
 local backoffUntil = 0
+local forceRestandUntil = 0
+local farBlacklist = {}
 
-table.insert(conns, HerdRefused.OnClientEvent:Connect(function(_, reason)
+table.insert(conns, HerdRefused.OnClientEvent:Connect(function(herdId, reason)
     if reason == "Wait" then
         backoffUntil = os.clock() + 1.0
     elseif reason == "Event" then
         backoffUntil = os.clock() + 3.0
+    elseif reason == "Line" then
+        forceRestandUntil = os.clock() + 2.0
+    elseif reason == "Far" and herdId ~= nil then
+        farBlacklist[herdId] = os.clock() + 3.0
     end
 end))
 
-local function standOnScopeLine()
+local function isWorldEventActive()
+    if WorldEvent and type(WorldEvent.active) == "function" then
+        local ok, active = pcall(WorldEvent.active)
+        if ok then return active == true end
+        reportError("AutoShoot", active)
+    end
+    local sg = ReplicatedStorage:GetAttribute("SnowGlobeState")
+    return sg == "Waves" or sg == "Boss"
+end
+
+local function isCutscenePlaying()
+    if ShotCutscene and type(ShotCutscene.isPlaying) == "function" then
+        local ok, playing = pcall(ShotCutscene.isPlaying)
+        if ok then return playing == true end
+        reportError("AutoShoot", playing)
+    end
+    return false
+end
+
+local function isLuckySnipeOn()
+    if LuckySnipeSwitch and type(LuckySnipeSwitch.isOn) == "function" then
+        local ok, on = pcall(LuckySnipeSwitch.isOn)
+        if ok then return on == true end
+        reportError("AutoShoot", on)
+    end
+    return LocalPlayer:GetAttribute("LuckySnipeOff") ~= true
+end
+
+local function getPrimaryScopeZone()
+    if ScopeReach and type(ScopeReach.lines) == "function" then
+        local ok, lines = pcall(ScopeReach.lines)
+        if ok and type(lines) == "table" and lines[1] then
+            return lines[1]
+        end
+    end
+    for _, inst in ipairs(CollectionService:GetTagged("ScopeZone")) do
+        if inst:IsA("BasePart") and inst:IsDescendantOf(Workspace) then
+            return inst
+        end
+    end
+    return nil
+end
+
+local function getScopeLineTransform(zone)
+    if not zone then return nil, nil end
+    if ScopeReach and type(ScopeReach.lineOf) == "function" then
+        local ok, pos, facing = pcall(ScopeReach.lineOf, zone)
+        if ok and typeof(pos) == "Vector3" and typeof(facing) == "Vector3" then
+            return pos, facing
+        end
+    end
+    local facing = zone:GetAttribute("ScopeFacing")
+    if typeof(facing) ~= "Vector3" then
+        facing = zone.CFrame.LookVector
+    end
+    local flat = Vector3.new(facing.X, 0, facing.Z)
+    local unit = flat.Magnitude <= 0.001 and Vector3.new(0, 0, 1) or flat.Unit
+    return (zone.CFrame * CFrame.new(0, zone.Size.Y / 2, 0)).Position, unit
+end
+
+local function canShootAtZ(zPos)
+    if ScopeReach and type(ScopeReach.canShoot) == "function" then
+        local ok, res = pcall(ScopeReach.canShoot, LocalPlayer, zPos)
+        if ok then return res == true end
+        reportError("AutoShoot", res)
+    end
+    return true
+end
+
+local function standOnScopeLine(force)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return false end
 
-    local lines = ScopeReach.lines()
-    local zone = lines and lines[1]
+    local zone = getPrimaryScopeZone()
     if not zone then return false end
 
-    local pos, facing = ScopeReach.lineOf(zone)
-    if (hrp.Position - pos).Magnitude > 6 then
+    local pos, facing = getScopeLineTransform(zone)
+    if not (pos and facing) then return false end
+
+    if force or (hrp.Position - pos).Magnitude > 6 then
         hrp.CFrame = CFrame.lookAt(pos + Vector3.new(0, 3, 0), pos + Vector3.new(0, 3, 0) + facing)
         return true
     end
@@ -561,23 +652,46 @@ local function findHighestValueTarget()
     local herdView = Workspace:FindFirstChild("HerdView")
     if not herdView then return nil end
 
+    local now = os.clock()
     local bestModel, bestId = nil, nil
     local bestCash, bestOdds = -1, -1
 
     for _, model in ipairs(herdView:GetChildren()) do
         if model:IsA("Model") then
             local herdId = model:GetAttribute("HerdId")
-            if herdId and Eggs.isAnimal(model.Name) then
-                local pos = model:GetPivot().Position
-                if ScopeReach.canShoot(LocalPlayer, pos.Z) then
-                    local cash = Eggs.petCash(model.Name) or 0
-                    if cash >= (snipeCfg.MinCash or 0) then
-                        local odds = Herd.catchOdds(model.Name, 1, nil) or 1
-                        if (cash > bestCash) or (cash == bestCash and odds > bestOdds) then
-                            bestModel = model
-                            bestId = herdId
-                            bestCash = cash
-                            bestOdds = odds
+            local blockedUntil = herdId ~= nil and farBlacklist[herdId] or nil
+            if herdId and (not blockedUntil or now >= blockedUntil) then
+                local isAnimal = true
+                if Eggs and type(Eggs.isAnimal) == "function" then
+                    local okAnim, resAnim = pcall(Eggs.isAnimal, model.Name)
+                    if okAnim then isAnimal = (resAnim == true) end
+                end
+                if isAnimal then
+                    local pos = model:GetPivot().Position
+                    if canShootAtZ(pos.Z) then
+                        local cash = 0
+                        if Eggs and type(Eggs.petCash) == "function" then
+                            local okCash, resCash = pcall(Eggs.petCash, model.Name)
+                            if okCash and type(resCash) == "number" then
+                                cash = resCash
+                            end
+                        end
+                        if cash >= (snipeCfg.MinCash or 0) then
+                            local odds = 1
+                            if Herd and type(Herd.catchOdds) == "function" then
+                                local okOdds, resOdds = pcall(Herd.catchOdds, model.Name, 1, nil)
+                                if okOdds and type(resOdds) == "number" then
+                                    odds = resOdds
+                                end
+                            else
+                                odds = math.max(1, pos.Z)
+                            end
+                            if (cash > bestCash) or (cash == bestCash and odds > bestOdds) then
+                                bestModel = model
+                                bestId = herdId
+                                bestCash = cash
+                                bestOdds = odds
+                            end
                         end
                     end
                 end
@@ -588,36 +702,45 @@ local function findHighestValueTarget()
     return bestModel, bestId
 end
 
+local function stepAutoShoot()
+    local now = os.clock()
+    if not isShootAllowed() then return end
+    if now < backoffUntil then return end
+    if (now - lastShot) < (snipeCfg.ShotCooldown or 0.55) then return end
+    if isWorldEventActive() then return end
+    if isCutscenePlaying() then return end
+    if LocalPlayer:GetAttribute("AfkTraining") then return end
+
+    local needLine = snipeCfg.AutoGoToLine and (not LocalPlayer:GetAttribute("OnScopeLine") or now < forceRestandUntil)
+    if needLine then
+        local forced = now < forceRestandUntil
+        forceRestandUntil = 0
+        if standOnScopeLine(forced) then
+            task.wait(0.6)
+        end
+    end
+
+    local model, herdId = findHighestValueTarget()
+    if model and herdId then
+        local hitPos = getTargetHitPos(model)
+        local useLucky = isLuckySnipeOn()
+        lastShot = os.clock()
+        local okFx, errFx = pcall(ShotFx.FireServer, ShotFx, hitPos)
+        if not okFx then
+            reportError("AutoShoot", errFx)
+        end
+        local okShoot, errShoot = pcall(HerdShoot.FireServer, HerdShoot, herdId, useLucky)
+        if not okShoot then
+            reportError("AutoShoot", errShoot)
+        end
+    end
+end
+
 task.spawn(function()
     while running do
-        local now = os.clock()
-        if isShootAllowed()
-            and now >= backoffUntil
-            and (now - lastShot) >= (snipeCfg.ShotCooldown or 0.55)
-            and not WorldEvent.active()
-            and not ShotCutscene.isPlaying()
-            and not LocalPlayer:GetAttribute("AfkTraining") then
-
-            if snipeCfg.AutoGoToLine and not LocalPlayer:GetAttribute("OnScopeLine") then
-                if standOnScopeLine() then
-                    task.wait(0.6)
-                end
-            end
-
-            local model, herdId = findHighestValueTarget()
-            if model and herdId then
-                local hitPos = getTargetHitPos(model)
-                local useLucky = LuckySnipeSwitch.isOn()
-                lastShot = os.clock()
-                local okFx, errFx = pcall(ShotFx.FireServer, ShotFx, hitPos)
-                if not okFx then
-                    reportError("AutoShoot", errFx)
-                end
-                local okShoot, errShoot = pcall(HerdShoot.FireServer, HerdShoot, herdId, useLucky)
-                if not okShoot then
-                    reportError("AutoShoot", errShoot)
-                end
-            end
+        local okStep, errStep = pcall(stepAutoShoot)
+        if not okStep then
+            reportError("AutoShoot", errStep)
         end
         task.wait(snipeCfg.CheckInterval or 0.2)
     end
@@ -625,7 +748,7 @@ end)
 
 task.spawn(function()
     while running do
-        if dummyCfg.Enabled then
+        if dummyCfg.Enabled and AfkStation then
             local curLevel = AfkStation.level(LocalPlayer)
             local nextLevel = AfkStation.after(curLevel)
             if nextLevel then
@@ -644,7 +767,8 @@ task.spawn(function()
 end)
 
 local function findShopPad()
-    for _, inst in ipairs(CollectionService:GetTagged(GunShop.PadTag)) do
+    local padTag = (GunShop and GunShop.PadTag) or "GunShopPad"
+    for _, inst in ipairs(CollectionService:GetTagged(padTag)) do
         if inst:IsA("BasePart") and inst:IsDescendantOf(workspace) then
             return inst
         end
@@ -653,6 +777,7 @@ local function findShopPad()
 end
 
 local function findBestAffordableUnowned()
+    if not GunShop then return nil end
     local owned = GunShop.owned(LocalPlayer)
     local money = LocalPlayer:GetAttribute("Money") or 0
     local bestGun = nil
@@ -735,7 +860,7 @@ end
 
 task.spawn(function()
     while running do
-        if farmCfg.Enabled then
+        if farmCfg.Enabled and Farm then
             local farm = findMyFarm()
             if farm then
                 local level = farm:GetAttribute("Level") or 1
@@ -780,6 +905,7 @@ end)
 local lastEquipBestSent = 0
 
 local function needsEquipBest(state)
+    if not (Eggs and Pets) then return false end
     if type(state) ~= "table" or type(state.Pets) ~= "table" or #state.Pets == 0 then
         return false
     end
@@ -807,7 +933,7 @@ local function checkAndEquipBest(state)
     local now = os.clock()
     if (now - lastEquipBestSent) < (bestPetsCfg.Cooldown or 1.0) then return end
 
-    if needsEquipBest(state or Inventory.state) then
+    if needsEquipBest(state or (Inventory and Inventory.state)) then
         lastEquipBestSent = now
         local ok, err = pcall(EggAction.FireServer, EggAction, "EquipBest")
         if not ok then
@@ -820,6 +946,7 @@ local sellingPets = false
 local lastSellRun = 0
 
 local function getUnworthyIds(st)
+    if not (Eggs and Pets) then return {} end
     if type(st) ~= "table" or type(st.Pets) ~= "table" or #st.Pets == 0 then
         return {}
     end
@@ -850,7 +977,7 @@ local function trySellPets(state)
     local now = os.clock()
     if (now - lastSellRun) < (sellCfg.Cooldown or 1.5) then return end
 
-    local toSell = getUnworthyIds(state or Inventory.state)
+    local toSell = getUnworthyIds(state or (Inventory and Inventory.state))
     if #toSell == 0 then return end
 
     sellingPets = true
@@ -881,7 +1008,7 @@ end))
 local chestTried = false
 
 local function checkBounties()
-    if not (running and claimCfg.Enabled and claimCfg.ClaimBounties) then return end
+    if not (running and claimCfg.Enabled and claimCfg.ClaimBounties and Quests) then return end
     if (LocalPlayer:GetAttribute("ReachStage") or 1) < (Quests.UnlockStage or 1) then return end
 
     local raw = LocalPlayer:GetAttribute(Quests.Attribute)
@@ -911,7 +1038,7 @@ local function checkBounties()
 end
 
 local function checkIndexTrails()
-    if not (running and claimCfg.Enabled and claimCfg.ClaimIndexTrails) then return end
+    if not (running and claimCfg.Enabled and claimCfg.ClaimIndexTrails and AnimalIndex) then return end
     local claimable = AnimalIndex.claimable(LocalPlayer)
     if type(claimable) ~= "table" then return end
 
@@ -936,12 +1063,16 @@ local function checkFreeChest()
     end
 end
 
-table.insert(conns, LocalPlayer:GetAttributeChangedSignal(Quests.Attribute):Connect(function()
-    task.delay(0.2, checkBounties)
-end))
-table.insert(conns, LocalPlayer:GetAttributeChangedSignal(AnimalIndex.Attribute):Connect(function()
-    task.delay(0.2, checkIndexTrails)
-end))
+if Quests and Quests.Attribute then
+    table.insert(conns, LocalPlayer:GetAttributeChangedSignal(Quests.Attribute):Connect(function()
+        task.delay(0.2, checkBounties)
+    end))
+end
+if AnimalIndex and AnimalIndex.Attribute then
+    table.insert(conns, LocalPlayer:GetAttributeChangedSignal(AnimalIndex.Attribute):Connect(function()
+        task.delay(0.2, checkIndexTrails)
+    end))
+end
 
 task.spawn(function()
     while running do
@@ -1014,6 +1145,15 @@ local function isPosSafeXZ(x, z, circles, lane, pad)
     return true
 end
 
+local function getServerClockNow()
+    if Clock and type(Clock.now) == "function" then
+        local ok, t = pcall(Clock.now)
+        if ok and type(t) == "number" then return t end
+    end
+    local okSrv, srv = pcall(function() return Workspace:GetServerTimeNow() end)
+    return (okSrv and type(srv) == "number") and srv or os.time()
+end
+
 local function stepSnowGlobeDodge(state)
     if not eventCfg.SnowGlobeDodge then return end
 
@@ -1022,7 +1162,7 @@ local function stepSnowGlobeDodge(state)
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not (hrp and hum and hum.Health > 0) then return end
 
-    local nowServer = Clock.now()
+    local nowServer = getServerClockNow()
     local stunUntil = LocalPlayer:GetAttribute("SnowGlobeStunUntil")
     if type(stunUntil) == "number" and nowServer < stunUntil then return end
 
@@ -1150,7 +1290,7 @@ local function stepSnowGlobe(now)
     stepSnowGlobeDodge(state)
 
     local stunUntil = LocalPlayer:GetAttribute("SnowGlobeStunUntil")
-    if type(stunUntil) == "number" and Clock.now() < stunUntil then
+    if type(stunUntil) == "number" and getServerClockNow() < stunUntil then
         return true
     end
 
@@ -1212,7 +1352,7 @@ end
 
 local function stepFrostFlyers(now)
     if not eventCfg.FrostFlyers then return end
-    if WorldEvent.active() or LocalPlayer:GetAttribute("AfkTraining") then return end
+    if isWorldEventActive() or LocalPlayer:GetAttribute("AfkTraining") then return end
 
     local tagged = CollectionService:GetTagged("ShotTarget")
     if #tagged == 0 then return end
@@ -1222,7 +1362,7 @@ local function stepFrostFlyers(now)
         if part:IsA("BasePart")
             and part:IsDescendantOf(Workspace)
             and part:GetAttribute("FlyerId") ~= nil
-            and ScopeReach.canShoot(LocalPlayer, part.Position.Z) then
+            and canShootAtZ(part.Position.Z) then
             bestPart = part
             break
         end
